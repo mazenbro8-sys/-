@@ -117,6 +117,7 @@ test('Public assets and CSS use non-overlapping top toast, 48px targets, bottom-
   }
   assert.ok(fs.readFileSync(new URL('../public/captain.html', import.meta.url), 'utf8').includes('captain.js?v=panther2026v36'));
   assert.ok(fs.readFileSync(new URL('../public/admin.html', import.meta.url), 'utf8').includes('/admin.js?v=panther2026v36'));
-  assert.ok(fs.readFileSync(new URL('../public/merchant.html', import.meta.url), 'utf8').includes('/merchant.js?v=panther2026v36'));
+  assert.ok(fs.readFileSync(new URL('../public/merchant.html', import.meta.url), 'utf8').includes('/merchant.css?v=panther2026v37'));
+  assert.ok(fs.readFileSync(new URL('../public/merchant.html', import.meta.url), 'utf8').includes('/merchant.js?v=panther2026v37'));
   assert.ok(fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8').includes('/download.js?v=panther2026v36'));
 });

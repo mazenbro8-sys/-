@@ -1,6 +1,92 @@
 import { $, $$, esc, time, badge, api, act, toast, connectWs, authScreen, header, makeMap, emoji, captainModal, animateMarker, makeRoute, fitMapToPoints, serialNo, renderInstallBanner, getNotificationsController } from './shared.js?v=panther2026v36';
 
-authScreen('merchant', (user) => {
+export const ORDER_PROGRESS_STEPS = [
+  { key: 'searching', label: 'بحث' },
+  { key: 'offered', label: 'عرض' },
+  { key: 'accepted', label: 'قبول' },
+  { key: 'picked_up', label: 'استلام' },
+  { key: 'delivered', label: 'تسليم' },
+];
+
+export function getOrderProgressState(status) {
+  switch (status) {
+    case 'searching':
+      return { stepIndex: 0, fillStep: 0, allDone: false };
+    case 'offered':
+      return { stepIndex: 1, fillStep: 1, allDone: false };
+    case 'accepted':
+      return { stepIndex: 2, fillStep: 2, allDone: false };
+    case 'picked_up':
+      return { stepIndex: 3, fillStep: 3, allDone: false };
+    case 'arrived':
+      return { stepIndex: 4, fillStep: 4, allDone: false };
+    case 'delivered':
+      return { stepIndex: 4, fillStep: 4, allDone: true };
+    default:
+      return { stepIndex: 0, fillStep: 0, allDone: false };
+  }
+}
+
+export function buildOrderTrackerHtml(status) {
+  const st = getOrderProgressState(status);
+  const stepsHtml = ORDER_PROGRESS_STEPS.map((step, idx) => {
+    const isDone = st.allDone || idx < st.stepIndex;
+    const isCurrent = !st.allDone && idx === st.stepIndex;
+    const cls = isDone ? 'is-done' : isCurrent ? 'is-current' : '';
+    const dotTxt = isDone ? '✓' : String(idx + 1);
+    return `
+      <li class="mt-tracker-step ${cls}" data-step-key="${step.key}"${isCurrent ? ' aria-current="step"' : ''}>
+        <span class="mt-tracker-dot" aria-hidden="true">${dotTxt}</span>
+        <span class="mt-tracker-label">${step.label}</span>
+      </li>`;
+  }).join('');
+
+  return `
+    <ol class="mt-order-tracker" data-step="${st.fillStep}" aria-label="تقدم الطلب">
+      <li class="mt-tracker-track" aria-hidden="true"><span class="mt-tracker-fill"></span></li>
+      ${stepsHtml}
+    </ol>`;
+}
+
+function buildSkeletonRows(colspan, count = 2) {
+  const card = `
+    <tr>
+      <td colspan="${colspan}" class="merchant-orders-empty">
+        <div class="mt-skeleton-card" aria-hidden="true">
+          <div class="mt-skeleton-row">
+            <span class="mt-skel-bar mt-skel-w-sm"></span>
+            <span class="mt-skel-bar mt-skel-w-pill"></span>
+          </div>
+          <span class="mt-skel-bar mt-skel-w-full"></span>
+          <span class="mt-skel-bar mt-skel-w-lg"></span>
+          <div class="mt-skeleton-row">
+            <span class="mt-skel-bar mt-skel-w-md"></span>
+            <span class="mt-skel-bar mt-skel-w-pill"></span>
+          </div>
+        </div>
+      </td>
+    </tr>`;
+  return Array.from({ length: count }, () => card).join('');
+}
+
+function buildEmptyStateHtml(colspan, title, subtitle, kind = 'live') {
+  const iconSvg = kind === 'live'
+    ? '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h.01"/><path d="M8.5 16.4a5 5 0 0 1 7 0"/><path d="M5 12.8a10 10 0 0 1 14 0"/><path d="M2 9.2a14 14 0 0 1 20 0"/></svg>'
+    : '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>';
+
+  return `
+    <tr>
+      <td colspan="${colspan}" class="merchant-orders-empty">
+        <div class="mt-empty-state">
+          <span class="mt-empty-icon">${iconSvg}</span>
+          <p class="mt-empty-title">${esc(title)}</p>
+          <p class="mt-empty-sub">${esc(subtitle)}</p>
+        </div>
+      </td>
+    </tr>`;
+}
+
+if (typeof document !== 'undefined') authScreen('merchant', (user) => {
   header(user.business_name || user.name || 'المنشأة', user);
   document.querySelector('.panther-header .hdr-user-chip')?.remove();
   document.querySelector('.panther-header [data-install-app]')?.remove();
@@ -23,11 +109,11 @@ authScreen('merchant', (user) => {
   app.innerHTML = `
   ${renderInstallBanner('merchant')}
   <div class="tabs">
-    <button type="button" data-tab="order" class="active">🛵 طلب كابتن</button>
-    <button type="button" data-tab="live" id="liveTabBtn">📡 الطلبات الحية</button>
-    <button type="button" data-tab="my">📦 طلباتي</button>
+    <button type="button" data-tab="order" class="active" aria-selected="true">🛵 طلب كابتن</button>
+    <button type="button" data-tab="live" id="liveTabBtn" aria-selected="false">📡 الطلبات الحية</button>
+    <button type="button" data-tab="my" aria-selected="false">📦 طلباتي</button>
   </div>
-  <section id="orderSection" class="tab-section">
+  <section id="orderSection" class="tab-section mt-tab-entering">
     <div class="hero" id="hero">
       <button type="button" class="hero-btn" id="heroBtn">🛵 اطلب كابتن</button>
     </div>
@@ -37,15 +123,15 @@ authScreen('merchant', (user) => {
         <button class="big" id="go">🛵 اطلب كابتن</button>
       </form>
     </div>
-    <div class="card merchant-summary-card" id="merchantOrderSummary">
+    <div class="card merchant-summary-card is-loading" id="merchantOrderSummary">
       <div class="merchant-summary-row">
         <div class="merchant-summary-status">
           <span class="merchant-status-dot" id="merchSummaryDot" aria-hidden="true"></span>
-          <span id="merchStatusTxt">لا توجد طلبات نشطة الآن</span>
+          <span id="merchStatusTxt">جاري تحميل الطلبات...</span>
         </div>
         <div class="merchant-summary-today">
-          <span class="mut">طلبات اليوم:</span>
-          <b id="merchTodayCount">0</b>
+          <span class="mut">طلبات اليوم</span>
+          <b id="merchTodayCount">—</b>
         </div>
       </div>
     </div>
@@ -54,12 +140,12 @@ authScreen('merchant', (user) => {
     <div class="live-split-grid">
       <div class="card live-orders-panel">
         <h3>📡 الطلبات الحية</h3>
-        <div class="tablewrap"><table><thead><tr><th>الرقم التسلسلي</th><th>عنوان التوصيل</th><th>الحالة</th><th>الكابتن</th><th></th></tr></thead><tbody id="liveRows"></tbody></table></div>
+        <div class="tablewrap"><table><thead><tr><th>الرقم التسلسلي</th><th>عنوان التوصيل</th><th>الحالة</th><th>الكابتن</th><th></th></tr></thead><tbody id="liveRows" class="mt-stagger-host"></tbody></table></div>
       </div>
       <div class="card live-map-panel">
         <h3>🗺️ التتبع المباشر</h3>
         <div id="trkinfo" class="mut">اختر طلباً نشطاً لتتبعه على الخريطة</div>
-        <div id="tmap" class="map" style="height:410px"></div>
+        <div id="tmap" class="map"></div>
       </div>
     </div>
   </section>
@@ -71,7 +157,7 @@ authScreen('merchant', (user) => {
           <thead>
             <tr><th>الرقم التسلسلي</th><th>عنوان التوصيل</th><th>الحالة</th><th>الكابتن</th><th>وقت الطلب</th><th>وقت الإغلاق</th><th></th></tr>
           </thead>
-          <tbody id="rows"></tbody>
+          <tbody id="rows" class="mt-stagger-host"></tbody>
         </table>
       </div>
     </div>
@@ -81,25 +167,54 @@ authScreen('merchant', (user) => {
   const orders = new Map();
   let selected = null, capMarker = null, destMarkers = [];
   let routeLayer = null, lastRouteTime = 0, routeSeq = 0;
+  let isInitialLoading = true;
+  let hasLoadedOnce = false;
+  let staggerOnceOnNextLoad = true;
+  const seenOrderIds = new Set();
+  const enteringOrderIds = new Set();
+
+  const triggerTabEntrance = (sectionEl, tbodyEl) => {
+    if (sectionEl) {
+      sectionEl.classList.remove('mt-tab-entering');
+      void sectionEl.offsetWidth;
+      sectionEl.classList.add('mt-tab-entering');
+    }
+    if (tbodyEl) {
+      tbodyEl.classList.remove('is-staggering');
+      void tbodyEl.offsetWidth;
+      tbodyEl.classList.add('is-staggering');
+    }
+  };
 
   const homeCenter = user.lat != null && user.lng != null ? [user.lat, user.lng] : undefined;
   const tm = makeMap('tmap', homeCenter, 14);
   if (homeCenter) L.marker(homeCenter, { icon: emoji('🏪') }).addTo(tm).bindTooltip(`🏪 ${esc(user.business_name || user.name || 'المنشأة')}`);
 
   function switchTab(tab) {
-    $$('.tabs button').forEach((btn) => btn.classList.toggle('active', btn.dataset.tab === tab));
+    $$('.tabs button').forEach((btn) => {
+      const on = btn.dataset.tab === tab;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
     $('#orderSection').classList.toggle('hide', tab !== 'order');
     $('#liveSection').classList.toggle('hide', tab !== 'live');
     $('#mySection').classList.toggle('hide', tab !== 'my');
-    if (tab === 'order' && !$('#addrInput').value.trim()) {
-      $('#formCard').classList.add('hide');
-      $('#hero').classList.remove('hide');
+    if (tab === 'order') {
+      if (!$('#addrInput').value.trim()) {
+        $('#formCard').classList.add('hide');
+        $('#hero').classList.remove('hide');
+      }
+      triggerTabEntrance($('#orderSection'));
     }
     if (tab === 'live') {
+      triggerTabEntrance($('#liveSection'), $('#liveRows'));
       setTimeout(() => {
         tm.invalidateSize();
         if (selected && orders.has(selected)) track(orders.get(selected));
       }, 60);
+    }
+    if (tab === 'my') {
+      triggerTabEntrance($('#mySection'), $('#rows'));
     }
   }
 
@@ -143,13 +258,161 @@ authScreen('merchant', (user) => {
     if (prev?.status_text && ['searching', 'offered'].includes(o.status) && !o.captain) {
       o.status_text = o.status_text || prev.status_text;
     }
+    if (hasLoadedOnce && !seenOrderIds.has(o.id)) {
+      enteringOrderIds.add(o.id);
+      seenOrderIds.add(o.id);
+      setTimeout(() => enteringOrderIds.delete(o.id), 450);
+    } else {
+      seenOrderIds.add(o.id);
+    }
     orders.set(o.id, o);
     render();
     if (selected === o.id) track(o);
   }
   const capLink = (o) => o.captain
-    ? `<a href="#" data-cap="${o.id}">🛵 ${esc(o.captain.name)} • 📞</a>`
+    ? `<a href="#" data-cap="${esc(o.id)}">🛵 ${esc(o.captain.name)} • 📞</a>`
     : `<span class="mut">${o.status_text ? `🔄 ${esc(o.status_text)}` : '— جاري التعيين —'}</span>`;
+
+  const buildOrderStatusRightHtml = (o, isLiveTab) => `
+    ${badge(o.status)}
+    ${isLiveTab && o.delay_until && o.delay_until > Date.now()
+      ? `<div class="mut">⏱️ مؤجل (${esc(Math.max(1, Math.ceil((o.delay_until - Date.now()) / 60000)))} د)</div>`
+      : isLiveTab && o.eta_minutes
+        ? `<div class="mut">وصول خلال ~${esc(Number(o.eta_minutes) || 0)} د</div>`
+        : ''}`;
+
+  const buildOrderActionsHtml = (o, isLiveTab) => `
+    ${isLiveTab
+      ? `<button type="button" class="ghost sm" data-sel="${esc(o.id)}">🗺️ تتبع حي</button>`
+      : LIVE.includes(o.status)
+        ? `<button type="button" class="ghost sm" data-sel="${esc(o.id)}">🗺️ تتبع</button>`
+        : ''}
+    ${['searching', 'offered'].includes(o.status) ? `<button type="button" class="bad sm" data-cancel="${esc(o.id)}">✕ إلغاء</button>` : ''}`;
+
+  function renderOrderCardHtml(o, isLiveTab) {
+    const isSelected = isLiveTab && selected === o.id;
+    const isEntering = enteringOrderIds.has(o.id);
+    const tracker = isLiveTab ? buildOrderTrackerHtml(o.status) : '';
+    return `
+      <tr class="merchant-order-card${isSelected ? ' is-selected-row' : ''}${isEntering ? ' is-entering' : ''}" data-order-id="${esc(o.id)}">
+        <td colspan="${isLiveTab ? 5 : 7}" class="merchant-order-card-cell">
+          <div class="merchant-order-card-head">
+            <div class="merchant-order-serial" dir="ltr"><b>${serialNo(o)}</b></div>
+            <div class="merchant-order-status">${buildOrderStatusRightHtml(o, isLiveTab)}</div>
+          </div>
+          ${tracker}
+          <div class="merchant-order-addr">📍 ${esc(o.customer_address || '—')}</div>
+          ${!isLiveTab ? `<div class="merchant-order-times mut">الطلب: ${time(o.created_at)}${o.closed_at ? ` • الإغلاق: ${time(o.closed_at)}` : ''}</div>` : ''}
+          <div class="merchant-order-meta">
+            <div class="merchant-order-cap">${capLink(o)}</div>
+            <div class="merchant-order-inline-actions">${buildOrderActionsHtml(o, isLiveTab)}</div>
+          </div>
+          ${o.status === 'accepted' ? `<button type="button" class="bad merchant-cancel-order-btn" data-cancel-accepted="${esc(o.id)}">إلغاء الطلب</button>` : ''}
+        </td>
+      </tr>`;
+  }
+
+  function updateOrderCardInPlace(tr, o, isLiveTab) {
+    tr.classList.toggle('is-selected-row', isLiveTab && selected === o.id);
+    if (enteringOrderIds.has(o.id)) tr.classList.add('is-entering');
+
+    const statusBox = tr.querySelector('.merchant-order-status');
+    const nextStatusHtml = buildOrderStatusRightHtml(o, isLiveTab);
+    if (statusBox && statusBox.dataset.prevStatusHtml !== nextStatusHtml) {
+      statusBox.innerHTML = nextStatusHtml;
+      statusBox.dataset.prevStatusHtml = nextStatusHtml;
+    }
+
+    if (isLiveTab) {
+      const trackerEl = tr.querySelector('.mt-order-tracker');
+      if (trackerEl) {
+        const st = getOrderProgressState(o.status);
+        trackerEl.dataset.step = String(st.fillStep);
+        const stepEls = trackerEl.querySelectorAll('.mt-tracker-step');
+        stepEls.forEach((stepEl, idx) => {
+          const isDone = st.allDone || idx < st.stepIndex;
+          const isCurrent = !st.allDone && idx === st.stepIndex;
+          stepEl.classList.toggle('is-done', isDone);
+          stepEl.classList.toggle('is-current', isCurrent);
+          if (isCurrent) stepEl.setAttribute('aria-current', 'step');
+          else stepEl.removeAttribute('aria-current');
+          const dot = stepEl.querySelector('.mt-tracker-dot');
+          if (dot) dot.textContent = isDone ? '✓' : String(idx + 1);
+        });
+      }
+    }
+
+    const capBox = tr.querySelector('.merchant-order-cap');
+    const nextCapHtml = capLink(o);
+    if (capBox && capBox.dataset.prevCapHtml !== nextCapHtml) {
+      capBox.innerHTML = nextCapHtml;
+      capBox.dataset.prevCapHtml = nextCapHtml;
+    }
+
+    if (!isLiveTab) {
+      const timesBox = tr.querySelector('.merchant-order-times');
+      const nextTimesHtml = `الطلب: ${time(o.created_at)}${o.closed_at ? ` • الإغلاق: ${time(o.closed_at)}` : ''}`;
+      if (timesBox && timesBox.dataset.prevTimesHtml !== nextTimesHtml) {
+        timesBox.innerHTML = nextTimesHtml;
+        timesBox.dataset.prevTimesHtml = nextTimesHtml;
+      }
+    }
+
+    const actsBox = tr.querySelector('.merchant-order-inline-actions');
+    const nextActsHtml = buildOrderActionsHtml(o, isLiveTab);
+    if (actsBox && actsBox.dataset.prevActsHtml !== nextActsHtml) {
+      actsBox.innerHTML = nextActsHtml;
+      actsBox.dataset.prevActsHtml = nextActsHtml;
+    }
+
+    const cell = tr.querySelector('.merchant-order-card-cell');
+    const cancelAcceptedBtn = cell?.querySelector('[data-cancel-accepted]');
+    if (o.status === 'accepted') {
+      if (!cancelAcceptedBtn && cell) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'bad merchant-cancel-order-btn';
+        b.dataset.cancelAccepted = String(o.id);
+        b.textContent = 'إلغاء الطلب';
+        cell.appendChild(b);
+      }
+    } else if (cancelAcceptedBtn) {
+      cancelAcceptedBtn.remove();
+    }
+  }
+
+  function reconcileOrderList(tbody, items, isLiveTab, emptyTitle, emptySub, emptyKind) {
+    if (!tbody) return;
+    tbody.setAttribute('aria-busy', isInitialLoading ? 'true' : 'false');
+    if (isInitialLoading) {
+      tbody.classList.remove('is-staggering');
+      tbody.innerHTML = buildSkeletonRows(isLiveTab ? 5 : 7, 2);
+      return;
+    }
+    if (!items.length) {
+      tbody.classList.remove('is-staggering');
+      tbody.innerHTML = buildEmptyStateHtml(isLiveTab ? 5 : 7, emptyTitle, emptySub, emptyKind);
+      return;
+    }
+
+    const existingCards = [...tbody.querySelectorAll(':scope > tr.merchant-order-card')];
+    const canReconcileInPlace = existingCards.length === items.length
+      && existingCards.every((el, idx) => Number(el.dataset.orderId) === Number(items[idx].id));
+
+    if (canReconcileInPlace) {
+      for (let i = 0; i < items.length; i += 1) {
+        updateOrderCardInPlace(existingCards[i], items[i], isLiveTab);
+      }
+      return;
+    }
+
+    tbody.innerHTML = items.map((o) => renderOrderCardHtml(o, isLiveTab)).join('');
+    if (staggerOnceOnNextLoad) {
+      tbody.classList.remove('is-staggering');
+      void tbody.offsetWidth;
+      tbody.classList.add('is-staggering');
+    }
+  }
 
   function render() {
     const list = [...orders.values()].sort((a, b) => b.id - a.id);
@@ -166,52 +429,40 @@ authScreen('merchant', (user) => {
     const todayCountEl = $('#merchTodayCount');
     const statusDot = $('#merchSummaryDot');
     if (summaryCard && statusTxt && todayCountEl) {
-      todayCountEl.textContent = String(todayCount);
-      if (liveList.length === 0) {
-        statusTxt.textContent = 'لا توجد طلبات نشطة الآن';
+      summaryCard.classList.toggle('is-loading', isInitialLoading);
+      if (isInitialLoading) {
+        todayCountEl.textContent = '—';
+        statusTxt.textContent = 'جاري تحميل الطلبات...';
         statusDot?.classList.remove('is-live');
       } else {
-        statusTxt.textContent = `يوجد ${liveList.length} طلب نشط حالياً`;
-        statusDot?.classList.add('is-live');
+        todayCountEl.textContent = String(todayCount);
+        if (liveList.length === 0) {
+          statusTxt.textContent = 'لا توجد طلبات نشطة الآن';
+          statusDot?.classList.remove('is-live');
+        } else {
+          statusTxt.textContent = `يوجد ${liveList.length} طلب نشط حالياً`;
+          statusDot?.classList.add('is-live');
+        }
       }
     }
 
-    const renderOrderCard = (o, isLiveTab) => `
-      <tr class="merchant-order-card ${isLiveTab && selected === o.id ? 'is-selected-row' : ''}">
-        <td colspan="${isLiveTab ? 5 : 7}" class="merchant-order-card-cell">
-          <div class="merchant-order-card-head">
-            <div class="merchant-order-serial" dir="ltr"><b>${serialNo(o)}</b></div>
-            <div class="merchant-order-status">
-              ${badge(o.status)}
-              ${isLiveTab && o.delay_until && o.delay_until > Date.now()
-                ? `<div class="mut">⏱️ مؤجل (${esc(Math.max(1, Math.ceil((o.delay_until - Date.now()) / 60000)))} د)</div>`
-                : isLiveTab && o.eta_minutes
-                  ? `<div class="mut">وصول خلال ~${esc(Number(o.eta_minutes) || 0)} د</div>`
-                  : ''}
-            </div>
-          </div>
-          <div class="merchant-order-addr">📍 ${esc(o.customer_address || '—')}</div>
-          ${!isLiveTab ? `<div class="merchant-order-times mut">الطلب: ${time(o.created_at)}${o.closed_at ? ` • الإغلاق: ${time(o.closed_at)}` : ''}</div>` : ''}
-          <div class="merchant-order-meta">
-            <div class="merchant-order-cap">${capLink(o)}</div>
-            <div class="merchant-order-inline-actions">
-              ${isLiveTab
-                ? `<button type="button" class="ghost sm" data-sel="${o.id}">🗺️ تتبع حي</button>`
-                : LIVE.includes(o.status)
-                  ? `<button type="button" class="ghost sm" data-sel="${o.id}">🗺️ تتبع</button>`
-                  : ''}
-              ${['searching', 'offered'].includes(o.status) ? `<button type="button" class="bad sm" data-cancel="${o.id}">✕ إلغاء</button>` : ''}
-            </div>
-          </div>
-          ${o.status === 'accepted' ? `<button type="button" class="bad merchant-cancel-order-btn" data-cancel-accepted="${o.id}">إلغاء الطلب</button>` : ''}
-        </td>
-      </tr>`;
-
-    $('#liveRows').innerHTML = liveList.map((o) => renderOrderCard(o, true)).join('')
-      || '<tr><td colspan="5" class="mut merchant-orders-empty">لا توجد طلبات حية حالياً</td></tr>';
-
-    $('#rows').innerHTML = list.map((o) => renderOrderCard(o, false)).join('')
-      || '<tr><td colspan="7" class="mut merchant-orders-empty">لا توجد طلبات سابقة</td></tr>';
+    reconcileOrderList(
+      $('#liveRows'),
+      liveList,
+      true,
+      'لا توجد طلبات حية حالياً',
+      'عند إنشاء طلب جديد سيظهر هنا مع شريط تتبع مباشر.',
+      'live'
+    );
+    reconcileOrderList(
+      $('#rows'),
+      list,
+      false,
+      'لا توجد طلبات سابقة',
+      'ستظهر جميع الطلبات المكتملة والملغاة هنا تلقائياً.',
+      'history'
+    );
+    if (!isInitialLoading) staggerOnceOnNextLoad = false;
   }
 
   const CANCEL_ACCEPTED_REASONS = [
@@ -387,6 +638,7 @@ authScreen('merchant', (user) => {
 
   function select(id) {
     selected = id;
+    render();
     track(orders.get(id));
   }
 
@@ -472,13 +724,31 @@ authScreen('merchant', (user) => {
     }
   };
 
+  render();
+
   const load = async () => {
-    const list = await api('/merchant/orders');
-    list.forEach((o) => orders.set(o.id, o));
-    render();
-    if (!selected) {
-      const firstLive = list.find((o) => LIVE.includes(o.status));
-      if (firstLive) selected = firstLive.id;
+    try {
+      const list = await api('/merchant/orders');
+      const liveIds = new Set(list.map((o) => o.id));
+      for (const existingId of orders.keys()) {
+        if (!liveIds.has(existingId)) orders.delete(existingId);
+      }
+      list.forEach((o) => {
+        if (hasLoadedOnce && !seenOrderIds.has(o.id)) {
+          enteringOrderIds.add(o.id);
+          setTimeout(() => enteringOrderIds.delete(o.id), 450);
+        }
+        seenOrderIds.add(o.id);
+        orders.set(o.id, o);
+      });
+      if (!selected) {
+        const firstLive = list.find((o) => LIVE.includes(o.status));
+        if (firstLive) selected = firstLive.id;
+      }
+      hasLoadedOnce = true;
+    } finally {
+      isInitialLoading = false;
+      render();
     }
   };
   load();
