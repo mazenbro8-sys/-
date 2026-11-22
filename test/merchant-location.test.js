@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawnTestServer } from './helpers/spawn-server.js';
 import { createRequire } from 'node:module';
 import { resolveAndParseGoogleMapsLink, GeoParseError } from '../src/geo.js';
 
@@ -12,9 +12,9 @@ const { createClient } = require('@libsql/client');
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'panther-merchant-loc-'));
 const dbPath = path.join(tmpDir, 'loc.db');
-const port = 4600 + Math.floor(Math.random() * 250);
-const base = `http://127.0.0.1:${port}/api`;
-let proc;
+let port;
+let base;
+let srv;
 
 async function call(p, method = 'GET', body = null, token = null) {
   const headers = {};
@@ -31,29 +31,20 @@ async function call(p, method = 'GET', body = null, token = null) {
 }
 
 before(async () => {
-  proc = spawn('node', ['src/server.js'], {
+  srv = await spawnTestServer({
     env: {
-      ...process.env,
-      PORT: String(port),
       DB_FILE: dbPath,
       JWT_SECRET: 'merchant-loc-test-secret-32-chars-min!!',
       ADMIN_PHONE: '0911111188',
       ADMIN_PASSWORD: 'Admin12345',
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
   });
-  for (let i = 0; i < 60; i++) {
-    try {
-      const r = await fetch(`${base}/zones`);
-      if (r.ok) return;
-    } catch {}
-    await new Promise((r) => setTimeout(r, 150));
-  }
-  throw new Error('merchant-location server did not start');
+  port = srv.port;
+  base = srv.base;
 });
 
-after(() => {
-  proc?.kill();
+after(async () => {
+  await srv?.stop();
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
 });
 

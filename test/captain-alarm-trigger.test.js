@@ -3,15 +3,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawnTestServer } from './helpers/spawn-server.js';
 
 import { createCaptainAlarmGate, CAPTAIN_TONES, normalizeCaptainTone } from '../public/shared.js';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'panther-alarm-trig-'));
 const dbPath = path.join(tmpDir, 'alarm-trig.db');
-const port = 6100 + Math.floor(Math.random() * 400);
-const base = `http://127.0.0.1:${port}/api`;
-let proc;
+let port;
+let base;
+let srv;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -56,25 +56,17 @@ async function waitFor(msgs, pred, timeoutMs = 3000) {
 let adm, merch, cap;
 
 before(async () => {
-  proc = spawn(process.execPath, ['src/server.js'], {
-    cwd: process.cwd(),
+  srv = await spawnTestServer({
     env: {
-      ...process.env,
-      PORT: String(port),
       DATA_DIR: tmpDir,
       DB_FILE: dbPath,
       ADMIN_PHONE: '0911111199',
       ADMIN_PASSWORD: 'Admin12345',
       JWT_SECRET: 'test-alarm-trigger-jwt-secret-32chars',
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
   });
-  let up = false;
-  for (let i = 0; i < 60 && !up; i++) {
-    try { up = (await fetch(`${base}/zones`)).ok; } catch {}
-    if (!up) await sleep(120);
-  }
-  if (!up) throw new Error('alarm-trigger test server did not start');
+  port = srv.port;
+  base = srv.base;
 
   adm = (await call('/auth/login', 'POST', { phone: '0911111199', password: 'Admin12345' })).data.token;
   const login = async (p) => (await call('/auth/login', 'POST', { phone: p, password: 'Passw0rdX' })).data.token;
@@ -88,8 +80,8 @@ before(async () => {
   cap = await reg('captain', '0939000001', { name: 'الكابتن منبه' });
 });
 
-after(() => {
-  if (proc && !proc.killed) proc.kill();
+after(async () => {
+  await srv?.stop();
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
 });
 

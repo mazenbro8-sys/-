@@ -1,24 +1,25 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnTestServer } from './helpers/spawn-server.js';
 
-const PORT = 3991, BASE = `http://localhost:${PORT}/api`;
+let BASE;
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mashwar-'));
-let proc;
+let srv;
 const call = async (p, method = 'GET', body, token) => {
   const r = await fetch(BASE + p, { method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: body ? JSON.stringify(body) : undefined });
   return { status: r.status, data: r.status === 204 ? null : await r.json() };
 };
 
 before(async () => {
-  proc = spawn(process.execPath, ['src/server.js'], { env: { ...process.env, PORT, DATA_DIR: dir, DB_FILE: path.join(dir, 't.db'), ADMIN_PHONE: '0911111111', ADMIN_PASSWORD: 'Admin12345', OFFER_TIMEOUT_MS: '1500' }, stdio: 'pipe' });
-  for (let i = 0; i < 50; i++) { try { await fetch(BASE + '/zones'); return; } catch { await new Promise((r) => setTimeout(r, 200)); } }
-  throw new Error('server did not start');
+  srv = await spawnTestServer({
+    env: { DATA_DIR: dir, DB_FILE: path.join(dir, 't.db'), ADMIN_PHONE: '0911111111', ADMIN_PASSWORD: 'Admin12345', OFFER_TIMEOUT_MS: '1500' },
+  });
+  BASE = srv.base;
 });
-after(() => { proc.kill(); try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}; });
+after(async () => { await srv?.stop(); try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}; });
 
 test('full delivery cycle with round-robin, privacy, settlement', async () => {
   const admin = (await call('/auth/login', 'POST', { phone: '0911111111', password: 'Admin12345' })).data.token;
@@ -247,7 +248,7 @@ test('full delivery cycle with round-robin, privacy, settlement', async () => {
   // Zone Admin WebSocket receives zone-scoped shortage counts (not global) on captain toggle & order notify
   const z2CapToken = await login('0966666669');
   assert.equal((await call('/me', 'GET', null, z2CapToken)).status, 200);
-  const zaWs = new WebSocket(`ws://localhost:${PORT}/ws`);
+  const zaWs = new WebSocket(srv.wsBase);
   const zaMessages = [];
   await new Promise((resolve, reject) => {
     zaWs.addEventListener('open', () => zaWs.send(JSON.stringify({ type: 'auth', token: zaToken })));

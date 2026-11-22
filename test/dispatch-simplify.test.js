@@ -192,7 +192,7 @@ test('Sweep disabled by default leaves stale online captains intact and starts n
   await runDispatcherTick();
   assert.equal((await db.get('SELECT online FROM users WHERE id=?', cap.id)).online, 1);
 
-  // Verify startDispatcher only registers the 5s dispatcher interval (no 10s setTimeout / 60s sweep interval)
+  // Verify startDispatcher registers only the 1s startup dispatcher tick and 5s dispatcher interval (no 10s setTimeout / 60s sweep interval)
   const origSetTimeout = globalThis.setTimeout;
   const origSetInterval = globalThis.setInterval;
   const createdTimers = [];
@@ -221,7 +221,7 @@ test('Sweep disabled by default leaves stale online captains intact and starts n
     }
   }
   assert.deepEqual(intervalDelays, [5_000], 'must only schedule the 5s dispatcher tick when sweep is disabled');
-  assert.deepEqual(timeoutDelays, [], 'must not schedule the 10s initial sweep timeout when sweep is disabled');
+  assert.deepEqual(timeoutDelays, [1_000], 'must schedule the 1s startup dispatcher tick and NOT the 10s initial sweep timeout when sweep is disabled');
 
   await db.run('UPDATE users SET online=0 WHERE id=?', cap.id);
 });

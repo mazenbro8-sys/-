@@ -3,13 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawnTestServer } from './helpers/spawn-server.js';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'panther-wallet-e2e-'));
 const dbPath = path.join(tmpDir, 'wallet.db');
-const port = 3900 + Math.floor(Math.random() * 400);
-const base = `http://127.0.0.1:${port}/api`;
-let proc;
+let base;
+let srv;
 
 async function call(p, method = 'GET', body = null, token = null) {
   const headers = {};
@@ -26,31 +25,20 @@ async function call(p, method = 'GET', body = null, token = null) {
 }
 
 before(async () => {
-  proc = spawn(process.execPath, ['src/server.js'], {
-    cwd: process.cwd(),
+  srv = await spawnTestServer({
     env: {
-      ...process.env,
-      PORT: String(port),
       DB_FILE: dbPath,
       ADMIN_PHONE: '0911111111',
       ADMIN_PASSWORD: 'Admin12345',
       JWT_SECRET: 'test-wallet-jwt-secret-at-least-32-chars',
       OFFER_TIMEOUT_MS: '500',
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
   });
-  for (let i = 0; i < 60; i++) {
-    try {
-      const r = await fetch(`${base}/zones`);
-      if (r.ok) return;
-    } catch {}
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  throw new Error('Wallet E2E server failed to start');
+  base = srv.base;
 });
 
-after(() => {
-  if (proc && !proc.killed) proc.kill();
+after(async () => {
+  await srv?.stop();
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
 });
 

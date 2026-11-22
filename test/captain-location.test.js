@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { spawn } from 'node:child_process';
+import { spawnTestServer } from './helpers/spawn-server.js';
 import { createRequire } from 'node:module';
 import {
   normalizeGpsReading,
@@ -223,12 +223,8 @@ test('animateMarker cancels prior RAF before starting a new animation', () => {
 test('server POST /api/captain/location: fix_age_ms clock-skew safety, validation, >2s out-of-order guard, 12s/8s server minGap, and legacy payloads', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'panther-loc-api-'));
   const dbPath = path.join(dir, 'test.db');
-  const port = 5500 + Math.floor(Math.random() * 200);
-  const base = `http://127.0.0.1:${port}/api`;
-  const srv = spawn(process.execPath, ['src/server.js'], {
-    env: { ...process.env, PORT: String(port), DATA_DIR: dir, DB_FILE: dbPath, JWT_SECRET: 'loc-test-secret-key-32-chars-minimum!!', ADMIN_PHONE: '0911111199', ADMIN_PASSWORD: 'Admin12345' },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  let srv;
+  let base;
   const call = async (p, method = 'GET', body = null, token = null) => {
     const h = {};
     if (body != null) h['Content-Type'] = 'application/json';
@@ -242,10 +238,10 @@ test('server POST /api/captain/location: fix_age_ms clock-skew safety, validatio
   };
 
   try {
-    for (let i = 0; i < 60; i++) {
-      try { const r = await fetch(`${base}/zones`); if (r.ok) break; } catch {}
-      await new Promise((r) => setTimeout(r, 120));
-    }
+    srv = await spawnTestServer({
+      env: { DATA_DIR: dir, DB_FILE: dbPath, JWT_SECRET: 'loc-test-secret-key-32-chars-minimum!!', ADMIN_PHONE: '0911111199', ADMIN_PASSWORD: 'Admin12345' },
+    });
+    base = srv.base;
 
     // Check migration idempotency & schema columns
     await withDb(async (c) => {
@@ -388,8 +384,7 @@ test('server POST /api/captain/location: fix_age_ms clock-skew safety, validatio
     rRate = await withDb(async (c) => (await c.execute({ sql: 'SELECT last_lat FROM users WHERE id=?', args: [capRate.id] })).rows[0]);
     assert.equal(rRate.last_lat, 33.502, 'idle moved ping after 12s minGap must succeed');
   } finally {
-    srv.kill();
-    await new Promise((r) => srv.once('exit', r));
+    await srv?.stop();
     try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }); } catch {}
   }
 });

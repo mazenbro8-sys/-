@@ -4,14 +4,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { spawn } from 'node:child_process';
 import { createClient } from '@libsql/client';
+import { spawnTestServer } from './helpers/spawn-server.js';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'panther-cap-details-'));
 const dbPath = path.join(tmpDir, 'cap-details.db');
-const port = 5500 + Math.floor(Math.random() * 300);
-const base = `http://127.0.0.1:${port}/api`;
-let proc;
+let base;
+let srv;
 
 async function call(p, method = 'GET', body = null, token = null) {
   const headers = {};
@@ -52,30 +51,20 @@ function collectKeysDeep(val, out = new Set()) {
 const SECRET_KEYS = ['pass_hash', 'password', 'token_version', 'failed_logins', 'locked_until'];
 
 before(async () => {
-  proc = spawn(process.execPath, ['src/server.js'], {
+  srv = await spawnTestServer({
     env: {
-      ...process.env,
-      PORT: String(port),
       DATA_DIR: tmpDir,
       DB_FILE: dbPath,
       ADMIN_PHONE: '0911111177',
       ADMIN_PASSWORD: 'Admin12345',
       OFFER_TIMEOUT_MS: '60000',
     },
-    stdio: 'pipe',
   });
-  for (let i = 0; i < 60; i++) {
-    try {
-      const r = await fetch(`${base}/zones`);
-      if (r.ok) return;
-    } catch {}
-    await new Promise((r) => setTimeout(r, 150));
-  }
-  throw new Error('captain-details server did not start');
+  base = srv.base;
 });
 
-after(() => {
-  proc?.kill();
+after(async () => {
+  await srv?.stop();
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
 });
 

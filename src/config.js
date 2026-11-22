@@ -27,7 +27,7 @@ function loadSecret() {
 }
 
 export const config = {
-  port: Number(process.env.PORT || 3000),
+  port: process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 3000,
   jwtSecret: loadSecret(),
   jwtTtl: '30d',
   prod: process.env.NODE_ENV === 'production',
@@ -40,6 +40,8 @@ export const config = {
   captainSweepEnabled: process.env.CAPTAIN_SWEEP_ENABLED === 'true',
   captainSweepStaleMs: Number(process.env.CAPTAIN_SWEEP_STALE_MS || 30 * 60_000), // 30 minutes
   captainSweepIntervalMs: Number(process.env.CAPTAIN_SWEEP_INTERVAL_MS || 60_000), // 60 seconds
+  locationsRetentionDays: Math.max(1, Number(process.env.LOCATIONS_RETENTION_DAYS || 14) || 14),
+  auditRetentionDays: Math.max(1, Number(process.env.AUDIT_RETENTION_DAYS || 90) || 90),
   defaultCommission: 2000,
   defaultOrderCostPoints: 25,
   pickupRadiusM: 100,

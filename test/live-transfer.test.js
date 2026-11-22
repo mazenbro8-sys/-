@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawnTestServer } from './helpers/spawn-server.js';
 import { getCaptainVisualState } from '../public/live-state.js';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'panther-live-transfer-'));
 const dbPath = path.join(tmpDir, 'live.db');
-const port = 4300 + Math.floor(Math.random() * 300);
-const base = `http://127.0.0.1:${port}/api`;
-let proc;
+let port;
+let base;
+let srv;
 
 async function call(p, method = 'GET', body = null, token = null) {
   const headers = {};
@@ -51,30 +51,21 @@ async function waitForMsg(msgs, pred, timeoutMs = 4000) {
 }
 
 before(async () => {
-  proc = spawn(process.execPath, ['src/server.js'], {
+  srv = await spawnTestServer({
     env: {
-      ...process.env,
-      PORT: String(port),
       DATA_DIR: tmpDir,
       DB_FILE: dbPath,
       ADMIN_PHONE: '0911111199',
       ADMIN_PASSWORD: 'Admin12345',
       OFFER_TIMEOUT_MS: '60000',
     },
-    stdio: 'pipe',
   });
-  for (let i = 0; i < 60; i++) {
-    try {
-      const r = await fetch(`${base}/zones`);
-      if (r.ok) return;
-    } catch {}
-    await new Promise((r) => setTimeout(r, 150));
-  }
-  throw new Error('live-transfer server did not start');
+  port = srv.port;
+  base = srv.base;
 });
 
-after(() => {
-  proc?.kill();
+after(async () => {
+  await srv?.stop();
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
 });
 

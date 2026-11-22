@@ -427,6 +427,18 @@ await runMigration('2026_11_captain_loc_accuracy_fix_at', async () => {
   }
 });
 
+// Hot-path query & retention indexes (idempotent, zero row rewrites)
+await runMigration('2026_11_hot_path_indexes', async () => {
+  await db.run("CREATE INDEX IF NOT EXISTS idx_orders_offered_captain ON orders(offered_captain_id, status) WHERE status='offered'");
+  await db.run("CREATE INDEX IF NOT EXISTS idx_orders_offer_expires ON orders(status, offer_expires_at) WHERE status='offered'");
+  await db.run('CREATE INDEX IF NOT EXISTS idx_orders_merchant_status_id_desc ON orders(merchant_id, status, id DESC)');
+  await db.run('CREATE INDEX IF NOT EXISTS idx_orders_zone_status_id_desc ON orders(zone_id, status, id DESC)');
+  await db.run('CREATE INDEX IF NOT EXISTS idx_locations_captain_id_desc ON locations(captain_id, id DESC)');
+  await db.run('CREATE INDEX IF NOT EXISTS idx_notifications_zone_id_desc ON notifications(zone_id, id DESC)');
+  await db.run('CREATE INDEX IF NOT EXISTS idx_audit_at ON audit(at)');
+  await db.run('CREATE INDEX IF NOT EXISTS idx_audit_actor_at ON audit(actor_id, at)');
+});
+
 export const NOTIFICATION_RETENTION_MS = 24 * 60 * 60 * 1000;
 export const NOTIFICATION_CLEANUP_INTERVAL_MS =
   Number(process.env.NOTIFICATION_CLEANUP_INTERVAL_MS) || 10 * 60 * 1000;
@@ -453,6 +465,88 @@ const cleanupTimer = setInterval(() => {
   });
 }, NOTIFICATION_CLEANUP_INTERVAL_MS);
 cleanupTimer.unref?.();
+
+export const DATA_RETENTION_BATCH_SIZE = 2000;
+export const DATA_RETENTION_INTERVAL_MS =
+  Number(process.env.DATA_RETENTION_CLEANUP_INTERVAL_MS) || 6 * 60 * 60 * 1000;
+export const DATA_RETENTION_STARTUP_DELAY_MS =
+  process.env.DATA_RETENTION_STARTUP_DELAY_MS !== undefined && process.env.DATA_RETENTION_STARTUP_DELAY_MS !== ''
+    ? Number(process.env.DATA_RETENTION_STARTUP_DELAY_MS)
+    : 5000;
+
+/**
+ * Batched retention cleanup for old locations (excluding rows tied to open/active orders)
+ * and old audit logs. Never modifies users.last_lat/last_lng and skips cleanly if closed.
+ */
+export async function cleanupExpiredData(now = Date.now(), { batchSize = DATA_RETENTION_BATCH_SIZE } = {}) {
+  const locCutoff = now - config.locationsRetentionDays * 24 * 60 * 60 * 1000;
+  const auditCutoff = now - config.auditRetentionDays * 24 * 60 * 60 * 1000;
+  const limit = Math.max(1, Math.min(10_000, Math.trunc(Number(batchSize) || DATA_RETENTION_BATCH_SIZE)));
+  let locationsDeleted = 0;
+  let auditDeleted = 0;
+
+  if (client.closed) {
+    return { locationsDeleted, auditDeleted, locCutoff, auditCutoff };
+  }
+
+  try {
+    while (!client.closed) {
+      const res = await db.run(
+        `DELETE FROM locations
+         WHERE id IN (
+           SELECT l.id FROM locations l
+           WHERE l.at < ?
+             AND (
+               l.order_id IS NULL
+               OR NOT EXISTS (
+                 SELECT 1 FROM orders o
+                 WHERE o.id = l.order_id
+                   AND o.status IN ('searching','offered','accepted','picked_up','arrived')
+               )
+             )
+           LIMIT ?
+         )`,
+        locCutoff,
+        limit
+      );
+      locationsDeleted += res.changes;
+      if (res.changes < limit) break;
+    }
+
+    while (!client.closed) {
+      const res = await db.run(
+        'DELETE FROM audit WHERE id IN (SELECT id FROM audit WHERE at < ? LIMIT ?)',
+        auditCutoff,
+        limit
+      );
+      auditDeleted += res.changes;
+      if (res.changes < limit) break;
+    }
+  } catch (e) {
+    if (e?.code === 'CLIENT_CLOSED' || /CLIENT_CLOSED/i.test(e?.message || '') || client.closed) {
+      return { locationsDeleted, auditDeleted, locCutoff, auditCutoff };
+    }
+    throw e;
+  }
+
+  return { locationsDeleted, auditDeleted, locCutoff, auditCutoff };
+}
+
+const dataRetentionStartupTimer = setTimeout(() => {
+  cleanupExpiredData().catch((e) => {
+    if (e?.code === 'CLIENT_CLOSED' || /CLIENT_CLOSED/i.test(e?.message || '') || client.closed) return;
+    console.error('data retention cleanup', e);
+  });
+}, DATA_RETENTION_STARTUP_DELAY_MS);
+dataRetentionStartupTimer.unref?.();
+
+const dataRetentionTimer = setInterval(() => {
+  cleanupExpiredData().catch((e) => {
+    if (e?.code === 'CLIENT_CLOSED' || /CLIENT_CLOSED/i.test(e?.message || '') || client.closed) return;
+    console.error('data retention cleanup', e);
+  });
+}, DATA_RETENTION_INTERVAL_MS);
+dataRetentionTimer.unref?.();
 
 /** Atomically append a ledger entry and update captain balance_points inside tx(). */
 export async function applyPointsEntry({

@@ -3,7 +3,26 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createClient } from '@libsql/client';
 
-function loadEnvFile(envPath = path.resolve(process.cwd(), '.env')) {
+/** Parent-before-child table dependency order for consistent backup/restore. */
+export const TABLE_DEPENDENCY_ORDER = [
+  'zones',
+  'users',
+  'orders',
+  'notifications',
+  'notification_reads',
+  'order_events',
+  'offers',
+  'locations',
+  'flags',
+  'settlements',
+  'settlements_legacy_syp',
+  'points_ledger',
+  'settings',
+  'audit',
+  'schema_migrations',
+];
+
+export function loadEnvFile(envPath = path.resolve(process.cwd(), '.env')) {
   if (!fs.existsSync(envPath)) return;
   const raw = fs.readFileSync(envPath, 'utf8');
   for (const line of raw.split(/\r?\n/)) {
@@ -21,6 +40,29 @@ function loadEnvFile(envPath = path.resolve(process.cwd(), '.env')) {
   }
 }
 
+export function resolveDbTarget({ url, authToken } = {}) {
+  loadEnvFile();
+  const envDbFile = (process.env.DB_FILE || '').trim();
+  const envTurso = !envDbFile && process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
+  const dataDir = process.env.DATA_DIR || path.join(process.cwd(), 'data');
+  const localFile = envDbFile
+    ? path.resolve(process.cwd(), envDbFile)
+    : path.resolve(dataDir, 'mashwar.db');
+  const targetUrl = url || envTurso || `file:${localFile}`;
+  const targetToken = authToken ?? (targetUrl.startsWith('file:') ? undefined : (process.env.TURSO_AUTH_TOKEN || '').trim() || undefined);
+  return { targetUrl, targetToken, isRemote: !targetUrl.startsWith('file:') };
+}
+
+export function orderTableNames(names) {
+  const rank = new Map(TABLE_DEPENDENCY_ORDER.map((t, i) => [t, i]));
+  return [...names].sort((a, b) => {
+    const ra = rank.has(a) ? rank.get(a) : Number.MAX_SAFE_INTEGER;
+    const rb = rank.has(b) ? rank.get(b) : Number.MAX_SAFE_INTEGER;
+    if (ra !== rb) return ra - rb;
+    return a.localeCompare(b);
+  });
+}
+
 function defaultOutPath() {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   return path.resolve(process.cwd(), 'data', 'backups', `backup-${stamp}.json`);
@@ -34,12 +76,9 @@ function parseOutArg(argv) {
 
 const ident = (name) => `"${String(name).replace(/"/g, '""')}"`;
 
-/** Read-only snapshot export of all tables and schema from Turso or local SQLite. */
+/** Read-only snapshot export of all tables, schema, and sqlite_sequence inside one read transaction. */
 export async function backupDatabase({ url, authToken, outPath } = {}) {
-  loadEnvFile();
-  const dbFile = process.env.DB_FILE || 'data/mashwar.db';
-  const targetUrl = url || process.env.TURSO_DATABASE_URL || `file:${path.resolve(process.cwd(), dbFile)}`;
-  const targetToken = authToken ?? process.env.TURSO_AUTH_TOKEN;
+  const { targetUrl, targetToken, isRemote } = resolveDbTarget({ url, authToken });
   const destination = outPath || defaultOutPath();
 
   const client = createClient({
@@ -48,47 +87,95 @@ export async function backupDatabase({ url, authToken, outPath } = {}) {
   });
 
   try {
-    const metaRes = await client.execute(
-      "SELECT name, type, sql FROM sqlite_master WHERE type IN ('table','index') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'libsql_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name ASC"
-    );
-    const schema = metaRes.rows.map((r) => ({
-      name: String(r.name),
-      type: String(r.type),
-      sql: r.sql ? String(r.sql) : null,
-    }));
-
+    const trx = await client.transaction('read');
+    let schema = [];
     const tables = {};
     const counts = {};
-    for (const item of schema) {
-      if (item.type !== 'table') continue;
-      const res = await client.execute(`SELECT * FROM ${ident(item.name)}`);
-      tables[item.name] = {
-        columns: res.columns ?? [],
-        rowCount: res.rows.length,
-        rows: res.rows,
-      };
-      counts[item.name] = res.rows.length;
+    let sqliteSequence = [];
+
+    try {
+      const metaRes = await trx.execute(
+        "SELECT name, type, sql FROM sqlite_master WHERE type IN ('table','index') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'libsql_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name ASC"
+      );
+      const rawSchema = metaRes.rows.map((r) => ({
+        name: String(r.name),
+        type: String(r.type),
+        sql: r.sql ? String(r.sql) : null,
+      }));
+
+      const tableRank = new Map(TABLE_DEPENDENCY_ORDER.map((t, i) => [t, i]));
+      schema = [...rawSchema].sort((a, b) => {
+        if (a.type !== b.type) return a.type === 'table' ? -1 : 1;
+        if (a.type === 'table') {
+          const ra = tableRank.has(a.name) ? tableRank.get(a.name) : Number.MAX_SAFE_INTEGER;
+          const rb = tableRank.has(b.name) ? tableRank.get(b.name) : Number.MAX_SAFE_INTEGER;
+          if (ra !== rb) return ra - rb;
+        }
+        return a.name.localeCompare(b.name);
+      });
+
+      const orderedTables = orderTableNames(schema.filter((s) => s.type === 'table').map((s) => s.name));
+      for (const tableName of orderedTables) {
+        const res = await trx.execute(`SELECT * FROM ${ident(tableName)}`);
+        const rows = res.rows.map((r) => ({ ...r }));
+        tables[tableName] = {
+          columns: res.columns ?? [],
+          rowCount: rows.length,
+          rows,
+        };
+        counts[tableName] = rows.length;
+      }
+
+      const seqCheck = await trx.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+      );
+      if (seqCheck.rows.length > 0) {
+        const seqRes = await trx.execute('SELECT name, seq FROM sqlite_sequence ORDER BY name ASC');
+        sqliteSequence = seqRes.rows.map((r) => ({ name: String(r.name), seq: Number(r.seq) }));
+        tables.sqlite_sequence = {
+          columns: seqRes.columns ?? ['name', 'seq'],
+          rowCount: sqliteSequence.length,
+          rows: sqliteSequence,
+        };
+        counts.sqlite_sequence = sqliteSequence.length;
+      }
+    } finally {
+      try { trx.close(); } catch {}
     }
 
     const payload = {
       created_at: new Date().toISOString(),
-      source: targetUrl.startsWith('file:') ? 'sqlite' : 'turso',
+      source: isRemote ? 'turso' : 'sqlite',
       schema,
+      sqlite_sequence: sqliteSequence,
       tables,
     };
 
-    fs.mkdirSync(path.dirname(destination), { recursive: true });
-    fs.writeFileSync(
-      destination,
-      JSON.stringify(payload, (_, v) => (typeof v === 'bigint' ? Number(v) : v), 2),
-      'utf8'
-    );
+    const json = JSON.stringify(payload, (_, v) => (typeof v === 'bigint' ? Number(v) : v), 2);
+    const dir = path.dirname(destination);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmpPath = path.join(dir, `.${path.basename(destination)}.tmp-${process.pid}-${Date.now()}`);
+    try {
+      fs.writeFileSync(tmpPath, json, 'utf8');
+      fs.renameSync(tmpPath, destination);
+    } catch (err) {
+      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+      throw err;
+    }
+
     const stat = fs.statSync(destination);
     if (!stat.isFile() || stat.size === 0) {
       throw new Error(`Backup verification failed: file missing or empty at ${destination}`);
     }
 
-    return { outPath: destination, resolvedPath: fs.realpathSync(destination), size: stat.size, counts, source: payload.source };
+    return {
+      outPath: destination,
+      resolvedPath: fs.realpathSync(destination),
+      size: stat.size,
+      counts,
+      source: payload.source,
+      tableOrder: Object.keys(tables),
+    };
   } finally {
     client.close();
   }

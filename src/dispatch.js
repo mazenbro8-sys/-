@@ -565,14 +565,23 @@ export async function sweepStaleCaptains(now = Date.now()) {
 /** Periodic tick: expire offers, (re)dispatch waiting orders, trigger shortage timeout, expire stale searches, and optionally run zombie sweep when enabled. */
 export function startDispatcher() {
   let running = false;
-  setInterval(async () => {
-    if (running) return;
+  const runTick = async () => {
+    if (running || db.client?.closed) return;
     running = true;
     try {
       await runDispatcherTick(defaultAlertedTimeouts);
-    } catch (e) { console.error('dispatcher', e); }
-    finally { running = false; }
-  }, 5_000);
+    } catch (e) {
+      if (e?.code === 'CLIENT_CLOSED' || /CLIENT_CLOSED/i.test(e?.message || '') || db.client?.closed) return;
+      console.error('dispatcher', e);
+    } finally {
+      running = false;
+    }
+  };
+  const startupDelayMs = process.env.DISPATCHER_STARTUP_DELAY_MS !== undefined && process.env.DISPATCHER_STARTUP_DELAY_MS !== ''
+    ? Math.max(0, Number(process.env.DISPATCHER_STARTUP_DELAY_MS) || 0)
+    : 1_000;
+  setTimeout(runTick, startupDelayMs).unref?.();
+  setInterval(runTick, 5_000);
 
   if (config.captainSweepEnabled) {
     let sweeping = false;

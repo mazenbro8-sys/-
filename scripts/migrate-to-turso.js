@@ -1,5 +1,8 @@
-// Migrates local data/mashwar.db into Turso Cloud (libSQL) without needing WSL or Turso CLI.
+// DEPRECATED: Legacy one-off local-to-Turso migration script.
+// Does not cover newer tables (points_ledger, notifications, notification_reads, schema_migrations, settlements_legacy_syp).
+// Use `npm run backup:turso` and `npm run restore:turso -- --file <backup.json> --confirm` instead.
 // Usage: node scripts/migrate-to-turso.js
+console.warn('⚠️ [DEPRECATED] scripts/migrate-to-turso.js is deprecated and omits newer tables (points_ledger, notifications, schema_migrations). Use backup:turso / restore:turso instead.');
 import { createClient } from '@libsql/client';
 import { pathToFileURL } from 'node:url';
 import fs from 'node:fs';

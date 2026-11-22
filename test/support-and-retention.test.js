@@ -4,13 +4,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { spawn } from 'node:child_process';
+import { spawnTestServer } from './helpers/spawn-server.js';
 import { createClient } from '@libsql/client';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'panther-support-retention-'));
 const dbPath = path.join(tmpDir, 'sr.db');
-const port = 5900 + Math.floor(Math.random() * 200);
-const base = `http://127.0.0.1:${port}/api`;
+let port;
+let base;
 let proc = null;
 let directClient = null;
 
@@ -31,10 +31,8 @@ async function call(p, method = 'GET', body = null, token = null) {
 }
 
 async function startServer(extraEnv = {}) {
-  const child = spawn(process.execPath, ['src/server.js'], {
+  const s = await spawnTestServer({
     env: {
-      ...process.env,
-      PORT: String(port),
       DATA_DIR: tmpDir,
       DB_FILE: dbPath,
       ADMIN_PHONE: '0911111188',
@@ -43,24 +41,14 @@ async function startServer(extraEnv = {}) {
       NOTIFY_RATE_LIMIT: '60',
       ...extraEnv,
     },
-    stdio: 'pipe',
   });
-  for (let i = 0; i < 60; i++) {
-    try {
-      const r = await fetch(`${base}/zones`);
-      if (r.ok) return child;
-    } catch {}
-    await sleep(120);
-  }
-  child.kill();
-  throw new Error('support-and-retention test server did not start');
+  port = s.port;
+  base = s.base;
+  return s;
 }
 
-async function stopServer(child) {
-  if (!child || child.killed) return;
-  const done = new Promise((resolve) => child.once('exit', resolve));
-  child.kill();
-  await Promise.race([done, sleep(2000)]);
+async function stopServer(s) {
+  await s?.stop();
 }
 
 let adm, z2, za1, m1, m2, c1;

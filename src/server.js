@@ -244,6 +244,8 @@ const server = http.createServer(app);
 attachWs(server);
 startDispatcher();
 server.listen(config.port, () => {
-  console.log(`PANTHER يعمل على http://localhost:${config.port}`);
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : config.port;
+  console.log(`PANTHER يعمل على http://localhost:${actualPort}`);
   console.log('  المنشأة: /merchant   الكابتن: /captain   الإدارة: /admin');
 });

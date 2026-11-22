@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawnTestServer } from './helpers/spawn-server.js';
 import {
   TRANSFER_HINT_TEXT,
   CAPTAIN_OFFLINE_TEXT,
@@ -15,9 +15,8 @@ import {
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'panther-fast-transfer-'));
 const dbPath = path.join(tmpDir, 'fast-transfer.db');
-const port = 4900 + Math.floor(Math.random() * 250);
-const base = `http://127.0.0.1:${port}/api`;
-let proc;
+let base;
+let srv;
 
 async function call(p, method = 'GET', body = null, token = null) {
   const headers = {};
@@ -47,30 +46,20 @@ function makeClientApi(token, log = []) {
 }
 
 before(async () => {
-  proc = spawn(process.execPath, ['src/server.js'], {
+  srv = await spawnTestServer({
     env: {
-      ...process.env,
-      PORT: String(port),
       DATA_DIR: tmpDir,
       DB_FILE: dbPath,
       ADMIN_PHONE: '0911111198',
       ADMIN_PASSWORD: 'Admin12345',
       OFFER_TIMEOUT_MS: '60000',
     },
-    stdio: 'pipe',
   });
-  for (let i = 0; i < 60; i++) {
-    try {
-      const r = await fetch(`${base}/zones`);
-      if (r.ok) return;
-    } catch {}
-    await new Promise((r) => setTimeout(r, 150));
-  }
-  throw new Error('live-transfer-fast server did not start');
+  base = srv.base;
 });
 
-after(() => {
-  proc?.kill();
+after(async () => {
+  await srv?.stop();
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
 });
 

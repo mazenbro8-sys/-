@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawnTestServer } from './helpers/spawn-server.js';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'panther-notifications-'));
 const dbPath = path.join(tmpDir, 'notif.db');
-const port = 5600 + Math.floor(Math.random() * 300);
-const base = `http://127.0.0.1:${port}/api`;
-let proc;
+let port;
+let base;
+let srv;
 
 async function call(p, method = 'GET', body = null, token = null) {
   const headers = {};
@@ -53,24 +53,17 @@ const unread = async (tok) => (await call('/notifications/unread-count', 'GET', 
 const send = (tok, body) => call('/admin/notifications', 'POST', { title: 'تنبيه', body: 'رسالة اختبار', ...body }, tok);
 
 before(async () => {
-  proc = spawn(process.execPath, ['src/server.js'], {
+  srv = await spawnTestServer({
     env: {
-      ...process.env,
-      PORT: String(port),
       DATA_DIR: tmpDir,
       DB_FILE: dbPath,
       ADMIN_PHONE: '0911111177',
       ADMIN_PASSWORD: 'Admin12345',
       NOTIFY_RATE_LIMIT: '30',
     },
-    stdio: 'pipe',
   });
-  let up = false;
-  for (let i = 0; i < 60 && !up; i++) {
-    try { up = (await fetch(`${base}/zones`)).ok; } catch {}
-    if (!up) await sleep(150);
-  }
-  if (!up) throw new Error('notifications test server did not start');
+  port = srv.port;
+  base = srv.base;
 
   adm = (await call('/auth/login', 'POST', { phone: '0911111177', password: 'Admin12345' })).data.token;
   const login = async (p) => (await call('/auth/login', 'POST', { phone: p, password: 'Passw0rdX' })).data.token;
@@ -90,8 +83,8 @@ before(async () => {
   adm2 = await reg('admin', '0911000002', { zone_id: null });
 });
 
-after(() => {
-  proc?.kill();
+after(async () => {
+  await srv?.stop();
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
 });
 

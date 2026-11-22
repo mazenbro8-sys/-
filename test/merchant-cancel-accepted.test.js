@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawnTestServer } from './helpers/spawn-server.js';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'panther-cancel-acc-'));
 const dbPath = path.join(tmpDir, 'cancel.db');
-const port = 6100 + Math.floor(Math.random() * 400);
-const base = `http://127.0.0.1:${port}/api`;
-let proc;
+let port;
+let base;
+let srv;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -54,11 +54,8 @@ async function waitFor(msgs, pred, timeoutMs = 3000) {
 let adm, merch, otherMerch, cap1, cap2;
 
 before(async () => {
-  proc = spawn(process.execPath, ['src/server.js'], {
-    cwd: process.cwd(),
+  srv = await spawnTestServer({
     env: {
-      ...process.env,
-      PORT: String(port),
       DATA_DIR: tmpDir,
       DB_FILE: dbPath,
       ADMIN_PHONE: '0911111188',
@@ -66,14 +63,9 @@ before(async () => {
       JWT_SECRET: 'test-cancel-accepted-jwt-secret-32-chars',
       CANCEL_ACCEPTED_RATE_LIMIT: '100',
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
   });
-  let up = false;
-  for (let i = 0; i < 60 && !up; i++) {
-    try { up = (await fetch(`${base}/zones`)).ok; } catch {}
-    if (!up) await sleep(120);
-  }
-  if (!up) throw new Error('cancel-accepted test server did not start');
+  port = srv.port;
+  base = srv.base;
 
   adm = (await call('/auth/login', 'POST', { phone: '0911111188', password: 'Admin12345' })).data.token;
   const login = async (p) => (await call('/auth/login', 'POST', { phone: p, password: 'Passw0rdX' })).data.token;
@@ -92,8 +84,8 @@ before(async () => {
   assert.equal((await call(`/admin/captains/${cap1.id}/topup`, 'POST', { points: 200, note: 'رصيد اختبار' }, adm)).status, 200);
 });
 
-after(() => {
-  if (proc && !proc.killed) proc.kill();
+after(async () => {
+  await srv?.stop();
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
 });
 

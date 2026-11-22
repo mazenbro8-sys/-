@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawnTestServer } from './helpers/spawn-server.js';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'panther-notif-targeting-'));
 const dbPath = path.join(tmpDir, 'targeting.db');
-const port = 5700 + Math.floor(Math.random() * 200);
-const base = `http://127.0.0.1:${port}/api`;
-let proc;
+let port;
+let base;
+let srv;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -56,24 +56,17 @@ const inboxIds = async (tok) => (await call('/notifications/inbox', 'GET', null,
 const send = (tok, body) => call('/admin/notifications', 'POST', { title: 'استهداف', body: 'رسالة تجريبية', ...body }, tok);
 
 before(async () => {
-  proc = spawn(process.execPath, ['src/server.js'], {
+  srv = await spawnTestServer({
     env: {
-      ...process.env,
-      PORT: String(port),
       DATA_DIR: tmpDir,
       DB_FILE: dbPath,
       ADMIN_PHONE: '0911111166',
       ADMIN_PASSWORD: 'Admin12345',
       NOTIFY_RATE_LIMIT: '60',
     },
-    stdio: 'pipe',
   });
-  let up = false;
-  for (let i = 0; i < 60 && !up; i++) {
-    try { up = (await fetch(`${base}/zones`)).ok; } catch {}
-    if (!up) await sleep(120);
-  }
-  if (!up) throw new Error('notification-targeting test server did not start');
+  port = srv.port;
+  base = srv.base;
 
   adm = (await call('/auth/login', 'POST', { phone: '0911111166', password: 'Admin12345' })).data.token;
   const reg = async (role, phone, extra = {}) => {
@@ -101,8 +94,8 @@ before(async () => {
   mZ2 = await reg('merchant', '0922000011', { business_name: 'متجر ٢', address: 'الثانية', lat: 33.52, lng: 36.27, zone_id: z2.id });
 });
 
-after(() => {
-  proc?.kill();
+after(async () => {
+  await srv?.stop();
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
 });
 
