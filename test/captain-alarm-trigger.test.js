@@ -172,7 +172,11 @@ test('captain web & Android alarm triggers stay silent on status presses and rep
     path.join(process.cwd(), 'android-captain', 'app', 'src', 'main', 'java', 'sy', 'panther', 'captain', 'MainActivity.java'),
     'utf8'
   );
-  assert.match(javaMain, /public void setTone\(String tone\)\s*\{\s*(?:\/\/[^\n]*\s*)*\}/, 'MainActivity.setTone must be a safe no-op');
+  assert.match(
+    javaMain,
+    /public void setTone\(String tone\)\s*\{\s*(?:if\s*\(!isCallerPageTrusted\(\)\)\s*return;\s*)?(?:\/\/[^\n]*\s*)*\}/,
+    'MainActivity.setTone must be a safe no-op after trusted caller guard'
+  );
 
   const checkStateMatch = javaSvc.match(/private void checkCaptainState\([\s\S]*?public synchronized void startSiren/);
   assert.ok(checkStateMatch, 'checkCaptainState must exist in CaptainService.java');

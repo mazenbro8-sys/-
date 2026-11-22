@@ -33,12 +33,15 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -51,6 +54,9 @@ public class CaptainService extends Service {
     public static final String ACTION_START_FOREGROUND_LOCATION = "sy.panther.captain.ACTION_START_FOREGROUND_LOCATION";
 
     private static final String TAG = "PantherCaptainService";
+    public static final String TRUSTED_SERVER_HOST = "mashwar-app.onrender.com";
+    public static final String TRUSTED_SERVER_ORIGIN = "https://" + TRUSTED_SERVER_HOST;
+    private static final long WAKELOCK_TIMEOUT_MS = 10 * 60_000L;
     private static final String CHANNEL_BG = "panther_bg_status";
     private static final String CHANNEL_ALERT = "panther_order_alert_v2";
     private static final String CHANNEL_MSG = "panther_messages";
@@ -89,8 +95,12 @@ public class CaptainService extends Service {
     private static int lastSeenActiveOrderId = -1;
 
     private volatile boolean serviceRunning = false;
+    private volatile boolean stopping = false;
     private Thread pollThread = null;
+    private final Object wakeLockSync = new Object();
     private PowerManager.WakeLock wakeLock;
+    private final Object chimeLock = new Object();
+    private ExecutorService chimeExecutor = null;
     private long lastInboxCheckAt = 0L;
     private long lastMsgChimeAt = 0L;
 
@@ -127,11 +137,38 @@ public class CaptainService extends Service {
         return locationTrackingActive && lastOk > 0L && (SystemClock.elapsedRealtime() - lastOk) <= NATIVE_ACTIVE_WINDOW_MS;
     }
 
+    public static String normalizeTrustedServerOrigin(String rawUrl) {
+        if (rawUrl == null) return null;
+        String trimmed = rawUrl.trim();
+        if (trimmed.isEmpty() || !trimmed.equals(rawUrl)) return null;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c <= 0x20 || c == 0x7f || c == '\\') return null;
+        }
+        try {
+            URI uri = URI.create(trimmed);
+            if (!"https".equalsIgnoreCase(uri.getScheme())) return null;
+            String auth = uri.getRawAuthority();
+            if (uri.getRawUserInfo() != null || auth == null || auth.contains("@")) return null;
+            String host = uri.getHost();
+            if (host == null || !TRUSTED_SERVER_HOST.equalsIgnoreCase(host)) return null;
+            int port = uri.getPort();
+            if (port != -1 && port != 443) return null;
+            if (uri.getRawQuery() != null || uri.getRawFragment() != null) return null;
+            String path = uri.getPath();
+            if (path != null && !path.isEmpty() && !"/".equals(path)) return null;
+            return TRUSTED_SERVER_ORIGIN;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
+        stopping = false;
         createChannels();
-        acquireWakeLock();
+        acquireOrRenewWakeLock();
     }
 
     @Override
@@ -141,11 +178,14 @@ public class CaptainService extends Service {
             return START_STICKY;
         }
         if (intent != null && "STOP_SERVICE".equals(intent.getAction())) {
+            stopping = true;
             stopLocationTracking();
             stopSiren();
+            releaseWakeLock();
             stopSelf();
             return START_NOT_STICKY;
         }
+        stopping = false;
 
         String action = intent != null ? intent.getAction() : null;
         boolean onlineReady = hasValidOnlinePrefs();
@@ -199,8 +239,8 @@ public class CaptainService extends Service {
         SharedPreferences prefs = getSharedPreferences("panther_prefs", MODE_PRIVATE);
         boolean online = prefs.getBoolean("online", false);
         String token = prefs.getString("token", "");
-        String serverUrl = prefs.getString("server_url", "");
-        return online && token != null && !token.isEmpty() && serverUrl != null && !serverUrl.isEmpty();
+        String serverUrl = normalizeTrustedServerOrigin(prefs.getString("server_url", ""));
+        return online && token != null && !token.isEmpty() && serverUrl != null;
     }
 
     private boolean hasFineLocationPermission() {
@@ -238,14 +278,36 @@ public class CaptainService extends Service {
         } catch (Exception ignored) {}
     }
 
-    private void acquireWakeLock() {
-        try {
-            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-            if (pm != null && (wakeLock == null || !wakeLock.isHeld())) {
-                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "panther:CaptainWakeLock");
-                wakeLock.acquire();
+    private void acquireOrRenewWakeLock() {
+        if (stopping) return;
+        synchronized (wakeLockSync) {
+            if (stopping) return;
+            try {
+                if (wakeLock == null) {
+                    PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                    if (pm != null) {
+                        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "panther:CaptainWakeLock");
+                        wakeLock.setReferenceCounted(false);
+                    }
+                }
+                if (wakeLock != null) {
+                    wakeLock.acquire(WAKELOCK_TIMEOUT_MS);
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void releaseWakeLock() {
+        synchronized (wakeLockSync) {
+            if (wakeLock != null) {
+                try {
+                    if (wakeLock.isHeld()) {
+                        wakeLock.release();
+                    }
+                } catch (Exception ignored) {}
+                wakeLock = null;
             }
-        } catch (Exception ignored) {}
+        }
     }
 
     private void createChannels() {
@@ -260,6 +322,7 @@ public class CaptainService extends Service {
             );
             bg.setDescription("يبقي تطبيق الكابتن متصلاً بالطلبات في الخلفية");
             bg.setShowBadge(false);
+            bg.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
             nm.createNotificationChannel(bg);
 
             NotificationChannel alert = new NotificationChannel(
@@ -270,7 +333,7 @@ public class CaptainService extends Service {
             alert.setDescription("إشعار فوري عند وصول طلب توصيل جديد للكابتن");
             alert.enableVibration(true);
             alert.setVibrationPattern(new long[]{0, 400, 200, 400});
-            alert.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            alert.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
             nm.createNotificationChannel(alert);
 
             NotificationChannel msgChannel = new NotificationChannel(
@@ -281,7 +344,7 @@ public class CaptainService extends Service {
             msgChannel.setDescription("اشعارات ورسائل الإدارة للكابتن");
             msgChannel.enableVibration(true);
             msgChannel.setVibrationPattern(new long[]{0, 200});
-            msgChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            msgChannel.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
             nm.createNotificationChannel(msgChannel);
         }
     }
@@ -306,8 +369,15 @@ public class CaptainService extends Service {
             .setOngoing(true)
             .setContentIntent(getLaunchPendingIntent());
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            Notification.Builder pub = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(this, CHANNEL_BG)
+                : new Notification.Builder(this);
+            pub.setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("🛵 PANTHER كابتن")
+                .setContentText(text);
             b.setCategory(Notification.CATEGORY_SERVICE)
-                .setVisibility(Notification.VISIBILITY_PUBLIC);
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(pub.build());
         }
         return b.build();
     }
@@ -331,8 +401,15 @@ public class CaptainService extends Service {
                 b.setPriority(Notification.PRIORITY_MAX);
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                Notification.Builder pub = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? new Notification.Builder(this, CHANNEL_ALERT)
+                    : new Notification.Builder(this);
+                pub.setSmallIcon(R.mipmap.ic_launcher)
+                    .setContentTitle("PANTHER")
+                    .setContentText("طلب جديد");
                 b.setCategory(Notification.CATEGORY_CALL)
-                    .setVisibility(Notification.VISIBILITY_PUBLIC);
+                    .setVisibility(Notification.VISIBILITY_PRIVATE)
+                    .setPublicVersion(pub.build());
             }
             nm.notify(NOTIF_OFFER_ID, b.build());
         } catch (Exception ignored) {}
@@ -365,13 +442,14 @@ public class CaptainService extends Service {
 
     private void checkCaptainState() {
         SharedPreferences prefs = getSharedPreferences("panther_prefs", MODE_PRIVATE);
-        String serverUrl = prefs.getString("server_url", "");
+        String serverUrl = normalizeTrustedServerOrigin(prefs.getString("server_url", ""));
         String token = prefs.getString("token", "");
         boolean online = prefs.getBoolean("online", false);
 
-        if (!online || token == null || token.isEmpty() || serverUrl == null || serverUrl.isEmpty()) {
+        if (!online || token == null || token.isEmpty() || serverUrl == null) {
             stopLocationTracking();
             stopSiren();
+            releaseWakeLock();
             return;
         }
 
@@ -379,6 +457,7 @@ public class CaptainService extends Service {
         try {
             URL url = new URL(serverUrl + "/api/captain/state");
             conn = (HttpURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(5000);
@@ -390,6 +469,7 @@ public class CaptainService extends Service {
                 prefs.edit().putBoolean("online", false).putString("token", "").apply();
                 stopLocationTracking();
                 stopSiren();
+                releaseWakeLock();
                 stopSelf();
                 return;
             }
@@ -408,9 +488,12 @@ public class CaptainService extends Service {
                 stopLocationTracking();
                 stopSiren();
                 clearOrderAlertNotification();
+                releaseWakeLock();
                 stopSelf();
                 return;
             }
+
+            acquireOrRenewWakeLock();
 
             JSONObject intervalsObj = data.optJSONObject("intervals");
             if (intervalsObj != null) {
@@ -490,12 +573,15 @@ public class CaptainService extends Service {
         }
     }
 
-    private void checkUnreadMessages(SharedPreferences prefs, String serverUrl, String token) {
+    private void checkUnreadMessages(SharedPreferences prefs, String rawServerUrl, String token) {
         if (alarmRunning) return;
+        String serverUrl = normalizeTrustedServerOrigin(rawServerUrl);
+        if (serverUrl == null || token == null || token.isEmpty()) return;
         HttpURLConnection conn = null;
         try {
             URL url = new URL(serverUrl + "/api/notifications/inbox");
             conn = (HttpURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(5000);
@@ -627,7 +713,14 @@ public class CaptainService extends Service {
             b.setPriority(Notification.PRIORITY_HIGH);
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            b.setVisibility(Notification.VISIBILITY_PUBLIC);
+            Notification.Builder pub = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(this, CHANNEL_MSG)
+                : new Notification.Builder(this);
+            pub.setSmallIcon(android.R.drawable.ic_dialog_email)
+                .setContentTitle("PANTHER")
+                .setContentText("رسالة جديدة من الإدارة");
+            b.setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(pub.build());
         }
         return b;
     }
@@ -696,51 +789,61 @@ public class CaptainService extends Service {
     }
 
     private void playMessageChime() {
-        if (alarmRunning) return;
-        new Thread(() -> {
-            if (alarmRunning) return;
-            int sampleRate = 16000;
-            // Distinct two-note admin message chime: triangle 660 Hz (180ms) -> 40ms gap -> 880 Hz (180ms), peak 0.36
-            double totalSec = 0.42;
-            int totalSamples = Math.max(1, (int) (sampleRate * totalSec));
-            int[] mix = new int[totalSamples];
-            addTonePulse(mix, sampleRate, true, 660.0, 660.0, 660.0, 0.00, 0.18, 0.36, 0.008, 0.008);
-            addTonePulse(mix, sampleRate, true, 880.0, 880.0, 880.0, 0.22, 0.18, 0.36, 0.008, 0.008);
-
-            short[] chime = new short[totalSamples];
-            for (int i = 0; i < totalSamples; i++) {
-                int v = mix[i];
-                if (v > Short.MAX_VALUE) v = Short.MAX_VALUE;
-                else if (v < Short.MIN_VALUE) v = Short.MIN_VALUE;
-                chime[i] = (short) v;
+        if (alarmRunning || stopping) return;
+        ExecutorService exec;
+        synchronized (chimeLock) {
+            if (stopping) return;
+            if (chimeExecutor == null || chimeExecutor.isShutdown()) {
+                chimeExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "PantherMsgChimeThread"));
             }
+            exec = chimeExecutor;
+        }
+        try {
+            exec.execute(() -> {
+                if (alarmRunning || stopping) return;
+                int sampleRate = 16000;
+                // Distinct two-note admin message chime: triangle 660 Hz (180ms) -> 40ms gap -> 880 Hz (180ms), peak 0.36
+                double totalSec = 0.42;
+                int totalSamples = Math.max(1, (int) (sampleRate * totalSec));
+                int[] mix = new int[totalSamples];
+                addTonePulse(mix, sampleRate, true, 660.0, 660.0, 660.0, 0.00, 0.18, 0.36, 0.008, 0.008);
+                addTonePulse(mix, sampleRate, true, 880.0, 880.0, 880.0, 0.22, 0.18, 0.36, 0.008, 0.008);
 
-            AudioTrack track = null;
-            try {
-                int minBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
-                AudioAttributes attrs = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build();
-                AudioFormat fmt = new AudioFormat.Builder()
-                    .setSampleRate(sampleRate)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build();
-                track = new AudioTrack(attrs, fmt, Math.max(minBuf, chime.length * 2), AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE);
-                track.play();
-                track.write(chime, 0, chime.length);
-                Thread.sleep(450);
-            } catch (Exception ignored) {
-            } finally {
-                if (track != null) {
-                    try {
-                        track.stop();
-                        track.release();
-                    } catch (Exception ignored) {}
+                short[] chime = new short[totalSamples];
+                for (int i = 0; i < totalSamples; i++) {
+                    int v = mix[i];
+                    if (v > Short.MAX_VALUE) v = Short.MAX_VALUE;
+                    else if (v < Short.MIN_VALUE) v = Short.MIN_VALUE;
+                    chime[i] = (short) v;
                 }
-            }
-        }, "PantherMsgChimeThread").start();
+
+                AudioTrack track = null;
+                try {
+                    int minBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                    AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build();
+                    AudioFormat fmt = new AudioFormat.Builder()
+                        .setSampleRate(sampleRate)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build();
+                    track = new AudioTrack(attrs, fmt, Math.max(minBuf, chime.length * 2), AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE);
+                    track.play();
+                    track.write(chime, 0, chime.length);
+                    Thread.sleep(450);
+                } catch (Exception ignored) {
+                } finally {
+                    if (track != null) {
+                        try {
+                            track.stop();
+                            track.release();
+                        } catch (Exception ignored) {}
+                    }
+                }
+            });
+        } catch (RejectedExecutionException ignored) {}
     }
 
     public synchronized void startSiren(long maxDurationMs) {
@@ -917,8 +1020,8 @@ public class CaptainService extends Service {
         SharedPreferences prefs = getSharedPreferences("panther_prefs", MODE_PRIVATE);
         boolean online = prefs.getBoolean("online", false);
         String token = prefs.getString("token", "");
-        String serverUrl = prefs.getString("server_url", "");
-        if (online && token != null && !token.isEmpty() && serverUrl != null && !serverUrl.isEmpty()) {
+        String serverUrl = normalizeTrustedServerOrigin(prefs.getString("server_url", ""));
+        if (online && token != null && !token.isEmpty() && serverUrl != null) {
             try {
                 Intent restartIntent = new Intent(getApplicationContext(), CaptainService.class);
                 restartIntent.setAction(ACTION_START_BACKGROUND);
@@ -952,9 +1055,10 @@ public class CaptainService extends Service {
 
     @Override
     public void onDestroy() {
+        stopping = true;
         serviceRunning = false;
-        stopLocationTracking();
         synchronized (locLock) {
+            stopLocationTrackingLocked();
             if (locNetExecutor != null) {
                 try { locNetExecutor.shutdownNow(); } catch (Exception ignored) {}
                 locNetExecutor = null;
@@ -965,14 +1069,18 @@ public class CaptainService extends Service {
                 locHandler = null;
             }
         }
+        synchronized (chimeLock) {
+            if (chimeExecutor != null) {
+                try { chimeExecutor.shutdownNow(); } catch (Exception ignored) {}
+                chimeExecutor = null;
+            }
+        }
         stopSiren();
         if (pollThread != null) {
             try { pollThread.interrupt(); } catch (Exception ignored) {}
             pollThread = null;
         }
-        if (wakeLock != null && wakeLock.isHeld()) {
-            try { wakeLock.release(); } catch (Exception ignored) {}
-        }
+        releaseWakeLock();
         super.onDestroy();
     }
 
@@ -1010,6 +1118,7 @@ public class CaptainService extends Service {
     };
 
     private void ensureLocationWorkersLocked() {
+        if (stopping) return;
         if (locationManager == null) {
             locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
         }
@@ -1023,12 +1132,14 @@ public class CaptainService extends Service {
         }
     }
 
+    // Must NOT wait for polling flag set later in startPolling() so cold starts register GPS immediately.
     private void startLocationTracking() {
-        if (!hasFineLocationPermission() || !hasValidOnlinePrefs()) {
+        if (stopping || !hasFineLocationPermission() || !hasValidOnlinePrefs()) {
             stopLocationTracking();
             return;
         }
         synchronized (locLock) {
+            if (stopping) return;
             authStoppedSending = false;
             locationTrackingActive = true;
             ensureLocationWorkersLocked();
@@ -1174,7 +1285,7 @@ public class CaptainService extends Service {
     }
 
     private void onNativeLocationFix(Location loc, boolean fromGps) {
-        if (loc == null || !serviceRunning || !locationTrackingActive || !hasFineLocationPermission()) return;
+        if (loc == null || stopping || !locationTrackingActive || !hasFineLocationPermission()) return;
         double lat = loc.getLatitude();
         double lng = loc.getLongitude();
         if (!Double.isFinite(lat) || !Double.isFinite(lng) || lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) {
@@ -1193,7 +1304,7 @@ public class CaptainService extends Service {
         long seqToSend;
         ScheduledExecutorService exec;
         synchronized (locLock) {
-            if (!locationTrackingActive || authStoppedSending) return;
+            if (stopping || !locationTrackingActive || authStoppedSending) return;
 
             if (fromGps) {
                 lastGpsFixElapsedMs = nowElapsed;
@@ -1243,15 +1354,17 @@ public class CaptainService extends Service {
         }
 
         final Location fixCopy = new Location(loc);
-        if (exec != null && !exec.isShutdown()) {
-            exec.execute(() -> postLocationAttempt(fixCopy, seqToSend, true));
+        if (!stopping && exec != null && !exec.isShutdown()) {
+            try {
+                exec.execute(() -> postLocationAttempt(fixCopy, seqToSend, true));
+            } catch (RejectedExecutionException ignored) {}
         }
     }
 
     private void postLocationAttempt(Location loc, long seq, boolean allowRetry) {
-        if (!serviceRunning || !locationTrackingActive || authStoppedSending) return;
+        if (stopping || !locationTrackingActive || authStoppedSending) return;
         synchronized (locLock) {
-            if (!locationTrackingActive || authStoppedSending || seq != sendSeq) return;
+            if (stopping || !locationTrackingActive || authStoppedSending || seq != sendSeq) return;
         }
 
         long rawAgeMs = computeFixAgeMs(loc);
@@ -1261,10 +1374,10 @@ public class CaptainService extends Service {
         long fixAgeMs = Math.max(0L, Math.min(LOC_MAX_FIX_AGE_MS, rawAgeMs));
 
         SharedPreferences prefs = getSharedPreferences("panther_prefs", MODE_PRIVATE);
-        String serverUrl = prefs.getString("server_url", "");
+        String serverUrl = normalizeTrustedServerOrigin(prefs.getString("server_url", ""));
         String token = prefs.getString("token", "");
         boolean online = prefs.getBoolean("online", false);
-        if (!online || token == null || token.isEmpty() || serverUrl == null || serverUrl.isEmpty()) {
+        if (!online || token == null || token.isEmpty() || serverUrl == null) {
             return;
         }
 
@@ -1286,6 +1399,7 @@ public class CaptainService extends Service {
             byte[] payloadBytes = body.toString().getBytes(StandardCharsets.UTF_8);
             URL url = new URL(serverUrl + "/api/captain/location");
             conn = (HttpURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(5000);
@@ -1332,19 +1446,23 @@ public class CaptainService extends Service {
     }
 
     private void scheduleSingleRetry(Location loc, long seq, boolean allowRetry) {
-        if (!allowRetry || !serviceRunning || !locationTrackingActive || authStoppedSending) return;
+        if (!allowRetry || stopping || !locationTrackingActive || authStoppedSending) return;
         synchronized (locLock) {
-            if (!locationTrackingActive || authStoppedSending || seq != sendSeq) return;
+            if (stopping || !locationTrackingActive || authStoppedSending || seq != sendSeq) return;
             if (locNetExecutor == null || locNetExecutor.isShutdown()) return;
             if (pendingRetryFuture != null) {
                 try { pendingRetryFuture.cancel(false); } catch (Exception ignored) {}
                 pendingRetryFuture = null;
             }
-            pendingRetryFuture = locNetExecutor.schedule(
-                () -> postLocationAttempt(loc, seq, false),
-                LOC_RETRY_DELAY_MS,
-                TimeUnit.MILLISECONDS
-            );
+            try {
+                pendingRetryFuture = locNetExecutor.schedule(
+                    () -> postLocationAttempt(loc, seq, false),
+                    LOC_RETRY_DELAY_MS,
+                    TimeUnit.MILLISECONDS
+                );
+            } catch (RejectedExecutionException ignored) {
+                pendingRetryFuture = null;
+            }
         }
     }
 

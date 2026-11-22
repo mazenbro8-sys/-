@@ -22,8 +22,8 @@ public class BootReceiver extends BroadcastReceiver {
         SharedPreferences prefs = context.getSharedPreferences("panther_prefs", Context.MODE_PRIVATE);
         boolean online = prefs.getBoolean("online", false);
         String token = prefs.getString("token", "");
-        String serverUrl = prefs.getString("server_url", "");
-        if (!online || token == null || token.isEmpty() || serverUrl == null || serverUrl.isEmpty()) {
+        String serverUrl = CaptainService.normalizeTrustedServerOrigin(prefs.getString("server_url", ""));
+        if (!online || token == null || token.isEmpty() || serverUrl == null) {
             return;
         }
 
